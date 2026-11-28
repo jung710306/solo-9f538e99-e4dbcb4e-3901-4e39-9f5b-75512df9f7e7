@@ -20,8 +20,8 @@ class UpstreamConfigOut(UpstreamConfig):
 
 class RoundRequest(BaseModel):
     upstream_ids: list[str] = Field(..., min_length=1, description="本轮选用的上游标识，如 [\"ntp1\",\"ntp2\"]")
-    max_probes: int = Field(..., ge=1, le=64, description="探测包数上限（所有入选上游合计）")
-    round_timeout_s: float = Field(..., gt=0, le=120, description="整轮时限（秒），到时立即结算")
+    max_probes: int = Field(..., ge=1, le=64, description="探测包数上限（所有入选上游合计；排队超时未发的包不计数）")
+    round_timeout_s: float = Field(..., gt=0, le=120, description="整轮时限（秒），到时立即结算；探测在限速队列中的排队时间也计入该时限")
     tolerance_ms: float = Field(..., gt=0, description="允许误差（毫秒）：偏差区间整体落入 ±该值 才算校时达标")
     ttl_s: float = Field(..., gt=0, le=86400, description="校时有效期（秒）：自校时成功时刻起算")
 
@@ -44,7 +44,8 @@ class RoundResult(BaseModel):
     status: str = Field(..., description="locked 校时成功 / failed 校时失败")
     reason: str
     selected_upstreams: list[str]
-    probes_sent: int
+    probes_sent: int = Field(..., description="实际发出的探测包数（排队超时被丢弃的不计入）")
+    probes_dropped_shaper: int = Field(0, description="在限速队列中超过轮次时限未发出而被丢弃的探测包数")
     replies_used: int = Field(..., description="同轮按时收到并用于推算的回包数")
     elapsed_ms: float
     offset_estimate_ms: float | None = Field(None, description="锁定的偏差点估计（参考钟 − 中继钟，毫秒；校正时加到中继钟面上）")
@@ -77,3 +78,48 @@ class RelayUdpAnswer(BaseModel):
     relay_offset_ms: float | None = Field(
         None, description="中继回包 transmit 与参考真值之差（毫秒），用于直观查看校正效果")
     packet_summary: str
+
+
+class ShaperConfigRequest(BaseModel):
+    capacity_packets_per_window: int = Field(
+        ..., ge=0, le=10000,
+        description="任意连续 100ms 内两类 UDP 报文合计发包上限；0 表示关闭限速（立即直发、不排队）")
+    reply_deadline_ms: float = Field(
+        ..., gt=0, le=60000,
+        description="设备应答时限（毫秒）：自中继收到该设备 NTP 请求起算，到期仍未发出的应答直接丢弃")
+
+
+class ShaperConfigOut(BaseModel):
+    enabled: bool = Field(..., description="true=限速生效（报文排队）；false=关闭限速，报文立即直发")
+    window_ms: float = Field(..., description="限速窗口长度，固定 100ms")
+    capacity_packets_per_window: int
+    reply_deadline_ms: float
+    queue_depth: dict[str, int] = Field(
+        ..., description="两类报文当前排队长度，键为 probe（发往上游的探测）/ reply（回给设备的应答）")
+
+
+class ShapedPacketRecord(BaseModel):
+    category: str = Field(..., description="probe 发往上游的探测 / reply 回给设备的应答")
+    seq: int = Field(..., description="该类别内的全局序号（按入队顺序）")
+    round_id: int | None = Field(None, description="探测所属校时轮次（应答为 null）")
+    label: str = Field(..., description="探测：目标上游 id；应答：设备地址")
+    status: str = Field(..., description="sent 实际发出 / dropped 到期或发送失败被丢弃")
+    reason: str | None = Field(None, description="丢弃原因（status=dropped 时）")
+    enqueued_wall: str | None = Field(None, description="入队时刻（UTC ISO）")
+    sent_wall: str | None = Field(None, description="实际发出时刻（UTC ISO，status=sent 时）")
+    queued_ms: float = Field(..., description="在限速队列中等待的毫秒数（丢弃时为入队到丢弃的耗时）")
+    detail: dict = Field(
+        default_factory=dict,
+        description="发包细节：探测含 t1/t2/t3/t4 等四时间戳（收到回包后），应答含 LI/stratum 与时间戳来源")
+
+
+class ShaperTrafficOut(BaseModel):
+    enabled: bool
+    window_ms: float
+    capacity_packets_per_window: int
+    reply_deadline_ms: float
+    stats: dict[str, dict[str, int]] = Field(
+        ..., description="按类别汇总：sent 实发数、dropped 超时未发数")
+    queue_depth: dict[str, int]
+    records: list[ShapedPacketRecord] = Field(
+        ..., description="逐包发包明细（最近 500 条），可据此核对实发时刻与丢弃原因")

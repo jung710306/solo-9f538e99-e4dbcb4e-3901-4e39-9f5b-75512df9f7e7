@@ -16,7 +16,8 @@ from dataclasses import dataclass, field
 
 from .clocks import RelayClock
 from .ntp import (PACKET_SIZE, VERSION, build_client_packet,
-                  from_ntp, intersect, offset_interval, parse_packet)
+                  intersect, offset_interval, parse_packet)
+from .shaper import CATEGORY_PROBE, LinkShaper
 
 # 单个探测包等待回包的最大窗口（秒），同时还受整轮时限 deadline 约束
 PROBE_WINDOW_S = 1.0
@@ -54,6 +55,14 @@ class Sample:
 
 
 @dataclass
+class ProbeAttempt:
+    """一次探测尝试的结果。sent=False 表示在限速队列中超过轮次时限被丢弃。"""
+    sent: bool
+    sample: Sample | None = None
+    drop_reason: str | None = None
+
+
+@dataclass
 class LockResult:
     estimate: float                      # 采纳的偏差点估计（秒，中继 - 参考）
     range_low: float
@@ -81,6 +90,7 @@ class RoundOutcome:
     upstream_ids: list[str]
     probes_sent: int
     elapsed_s: float
+    probes_dropped_shaper: int = 0
     samples: list[Sample] = field(default_factory=list)
     merged: tuple[float, float] | None = None
     tolerance_ms: float | None = None
@@ -92,11 +102,13 @@ class RoundEngine:
     def __init__(self, relay_clock: RelayClock,
                  registry,  # Mapping[str, UpstreamEntry]
                  reference=None,        # ReferenceClock，用于记录锁定瞬间的参考时间
-                 probe_window_s: float = PROBE_WINDOW_S):
+                 probe_window_s: float = PROBE_WINDOW_S,
+                 shaper: LinkShaper | None = None):
         self._clock = relay_clock
         self._registry = registry
         self._reference = reference
         self._probe_window = probe_window_s
+        self._shaper = shaper
         self._state_lock = threading.Lock()
         self._active = False
         self._lock: LockResult | None = None
@@ -152,19 +164,31 @@ class RoundEngine:
         samples: list[Sample] = []
         intervals: list[tuple[float, float]] = []
         probes_sent = 0
+        probes_dropped = 0
+        attempts = 0
         lock: LockResult | None = None
         merged: tuple[float, float] | None = None
         reason = ""
         cursor = 0
 
         try:
-            while probes_sent < max_probes and time.monotonic() < deadline:
+            while attempts < max_probes and time.monotonic() < deadline:
                 entry = entries[cursor % len(entries)]
                 cursor += 1
+                attempts += 1
+                attempt = self._probe(entry, attempts, deadline, round_id)
+                if not attempt.sent:
+                    # 在限速队列里排到超过整轮时限仍未发出：直接丢弃，
+                    # 轮次只计实发探测；队列里的等待本身已经消耗时限，结束本轮
+                    probes_dropped += 1
+                    reason = (f"有 {probes_dropped} 个探测包在限速队列中超过整轮时限"
+                              f"（{round_timeout_s * 1000:.0f}ms）未发出被丢弃，"
+                              "轮次只统计实际发出的探测")
+                    break
                 probes_sent += 1
-                sample = self._probe(entry, probes_sent, deadline)
+                sample = attempt.sample
                 if sample is None:
-                    continue  # 超时/丢失：只凭按时收到的回包，跳过
+                    continue  # 已发出但回包超时/丢失：只凭按时收到的回包，跳过
                 samples.append(sample)
                 intervals.append((sample.lo, sample.hi))
                 merged = intersect(intervals)
@@ -188,7 +212,7 @@ class RoundEngine:
                                   f"±{half_width*1000:.3f} ms ≤ ±{tolerance_ms:.3f} ms")
                         break
 
-            if lock is None:
+            if lock is None and not reason:
                 reason = self._failure_reason(samples, merged, tolerance_s, deadline)
         finally:
             elapsed = time.monotonic() - started
@@ -199,6 +223,7 @@ class RoundEngine:
                 upstream_ids=list(upstream_ids),
                 probes_sent=probes_sent,
                 elapsed_s=elapsed,
+                probes_dropped_shaper=probes_dropped,
                 samples=samples,
                 merged=merged,
                 tolerance_ms=tolerance_ms,
@@ -228,23 +253,44 @@ class RoundEngine:
                 f"±{tolerance_s*1000:.3f} ms，保持旧结果")
 
     def _probe(self, entry: UpstreamEntry, seq: int,
-               deadline: float) -> Sample | None:
-        """发一个真实 UDP 探测；仅接受同轮、同源、origin 匹配的按时回包。"""
+               deadline: float, round_id: int) -> ProbeAttempt:
+        """发一个真实 UDP 探测；仅接受同轮、同源、origin 匹配的按时回包。
+
+        探测包经出口限速器排队：排队时间计入整轮时限 deadline，
+        到期仍未发出则返回 sent=False（轮次不计数）。t1 在包实际发出的
+        瞬间按中继原始钟打点，保证四时间戳数学与真实收发时刻一致。
+        """
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return None
+            return ProbeAttempt(False, drop_reason="入队前整轮时限已到")
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            sock.settimeout(min(self._probe_window, remaining))
-            t1 = self._clock.now()
-            sock.sendto(build_client_packet(t1), (entry.host, entry.port))
+            def _send() -> dict:
+                # 在调度线程内、真正 sendto 的瞬间打 t1
+                t1 = self._clock.now()
+                sock.sendto(build_client_packet(t1), (entry.host, entry.port))
+                return {"t1": t1, "target": f"{entry.host}:{entry.port}"}
+
+            if self._shaper is not None:
+                record = self._shaper.submit(
+                    CATEGORY_PROBE, _send, label=entry.upstream_id,
+                    deadline_mono=deadline, round_id=round_id)
+                if record["status"] != "sent":
+                    return ProbeAttempt(False, drop_reason=record["reason"])
+                t1 = record["detail"]["t1"]
+            else:
+                t1 = _send()["t1"]
+
+            # 排队已消耗一部分时限：回包窗口同时受单包窗口与整轮 deadline 约束
+            sock.settimeout(min(self._probe_window,
+                                max(0.0, deadline - time.monotonic())))
             while True:
                 try:
                     data, addr = sock.recvfrom(2048)
                 except socket.timeout:
-                    return None
+                    return ProbeAttempt(True, sample=None)
                 except OSError:
-                    return None
+                    return ProbeAttempt(True, sample=None)
                 if (addr[0], addr[1]) != (entry.host, entry.port):
                     continue  # 非本上游地址，忽略并继续等
                 if len(data) < PACKET_SIZE:
@@ -262,9 +308,9 @@ class RoundEngine:
                 lo, hi, rtt, est = offset_interval(t1, pkt.recv, pkt.transmit, t4)
                 if rtt < 0:
                     continue
-                return Sample(
+                return ProbeAttempt(True, sample=Sample(
                     upstream_id=entry.upstream_id, seq=seq,
                     t1=t1, t2=pkt.recv, t3=pkt.transmit, t4=t4,
-                    rtt=rtt, estimate=est, lo=lo, hi=hi)
+                    rtt=rtt, estimate=est, lo=lo, hi=hi))
         finally:
             sock.close()

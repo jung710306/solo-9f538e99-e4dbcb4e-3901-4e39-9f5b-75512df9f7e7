@@ -19,7 +19,9 @@ from .registry import (DEFAULT_UPSTREAM_IDS, UpstreamRegistry,
                        build_remote_registry, control_base_url)
 from .relay_udp import RelayUdpServer
 from .schemas import (ProbeSample, RelayState, RelayUdpAnswer, RoundRequest,
-                      RoundResult, UpstreamConfig, UpstreamConfigOut)
+                      RoundResult, ShaperConfigOut, ShaperConfigRequest,
+                      ShaperTrafficOut, UpstreamConfig, UpstreamConfigOut)
+from .shaper import CATEGORIES, LinkShaper
 from .upstream import SimulatedUpstream, UpstreamRuntimeConfig
 
 # 模拟上游默认监听端口（嵌入式）
@@ -47,6 +49,7 @@ def _round_out(outcome) -> RoundResult:
     return RoundResult(
         round_id=outcome.round_id, status=outcome.status, reason=outcome.reason,
         selected_upstreams=outcome.upstream_ids, probes_sent=outcome.probes_sent,
+        probes_dropped_shaper=outcome.probes_dropped_shaper,
         replies_used=len(outcome.samples), elapsed_ms=outcome.elapsed_s * 1000.0,
         offset_estimate_ms=(lock.estimate * 1000.0 if lock else None),
         offset_range_ms=((lock.range_low * 1000.0, lock.range_high * 1000.0)
@@ -56,17 +59,37 @@ def _round_out(outcome) -> RoundResult:
         samples=[_sample_out(s) for s in outcome.samples])
 
 
+def _record_out(record: dict) -> dict:
+    """限速发包明细转成 /docs 输出（单调钟时刻 -> UTC ISO）。"""
+    return {
+        "category": record["category"],
+        "seq": record["seq"],
+        "round_id": record.get("round_id"),
+        "label": record.get("label", ""),
+        "status": record["status"],
+        "reason": record.get("reason"),
+        "enqueued_wall": _iso(record["enqueued_wall"]) if record.get("enqueued_wall") else None,
+        "sent_wall": _iso(record["sent_wall"]) if record.get("sent_wall") else None,
+        "queued_ms": round(record.get("queued_ms", 0.0), 3),
+        "detail": record.get("detail", {})}
+
+
 def create_app(*, embedded: bool = True,
                relay_host: str = "127.0.0.1", relay_port: int = DEFAULT_RELAY_PORT,
                relay_bias_ms: float = DEFAULT_BIAS_MS) -> FastAPI:
     app = FastAPI(
         title="机房 NTP 中继校时演练",
-        version="1.0",
+        version="1.1",
         description=(
             "三台模拟上游共用参考钟，可分别设置去程延迟、回程延迟、应答耗时与失联；"
             "中继原始钟带固定偏差。在本页选择本轮上游并发起真实 UDP 校时，"
             "仅采信同轮按时收到的 NTP 回包，按四时间戳推算偏差范围；"
-            "单包或多包交集能证明误差达标即更新中继，有效期自校时成功起算。"))
+            "单包或多包交集能证明误差达标即更新中继，有效期自校时成功起算。"
+            "出口限速（/shaper/*）模拟交换机：发往上游的探测与回给设备的应答"
+            "共用一条链路，在任意连续 100ms 窗口内争用合计发包额度，两类同排队时"
+            "轮流发送、只有一类时独占额度；探测排队计入轮次时限、应答排队计入"
+            "设备应答时限，到期未发直接丢弃；应答按实际收发时刻打时间戳，"
+            "并按发出应答时有效的校时结果给时。"))
     app.state.embedded = embedded
     app.state.reference = ReferenceClock()
     app.state.relay_clock = RelayClock(app.state.reference, relay_bias_ms / 1000.0)
@@ -89,11 +112,14 @@ def create_app(*, embedded: bool = True,
         app.state.upstreams = {}
 
     app.state.registry = registry
+    # 出口限速器：默认关闭（capacity=0，立即直发），在 /docs 用 PUT /shaper/config 开启
+    app.state.shaper = LinkShaper(capacity_packets=0, reply_deadline_s=1.0)
     app.state.engine = RoundEngine(
-        app.state.relay_clock, registry, reference=app.state.reference)
+        app.state.relay_clock, registry, reference=app.state.reference,
+        shaper=app.state.shaper)
     app.state.relay_server = RelayUdpServer(
         relay_host, relay_port, app.state.relay_clock,
-        app.state.engine, app.state.reference)
+        app.state.engine, app.state.reference, shaper=app.state.shaper)
     app.state.relay_server.start()
 
     # ---------- 状态与说明 ----------
@@ -205,14 +231,54 @@ def create_app(*, embedded: bool = True,
         app.state.relay_clock.set_bias(bias_ms / 1000.0)
         return {"raw_bias_ms": bias_ms}
 
+    # ---------- 出口限速 ----------
+    @app.get("/shaper/config", response_model=ShaperConfigOut,
+             tags=["出口限速"],
+             summary="查看出口限速配置（100ms 窗口合计发包上限与设备应答时限）")
+    def get_shaper_config() -> ShaperConfigOut:
+        return ShaperConfigOut(**app.state.shaper.config_snapshot())
+
+    @app.put("/shaper/config", response_model=ShaperConfigOut,
+             tags=["出口限速"],
+             summary="开启/调整限速：设任意连续 100ms 内两类 UDP 合计发包上限与应答时限")
+    def put_shaper_config(cfg: ShaperConfigRequest) -> ShaperConfigOut:
+        shaper: LinkShaper = app.state.shaper
+        shaper.update_config(
+            capacity_packets=cfg.capacity_packets_per_window,
+            reply_deadline_s=cfg.reply_deadline_ms / 1000.0)
+        return ShaperConfigOut(**shaper.config_snapshot())
+
+    @app.get("/shaper/traffic", response_model=ShaperTrafficOut,
+             tags=["出口限速"],
+             summary="按类别查实发时刻、排队耗时与超时未发数（逐包明细）")
+    def get_shaper_traffic(category: str | None = None,
+                           include_records: bool = True) -> ShaperTrafficOut:
+        if category is not None and category not in CATEGORIES:
+            raise HTTPException(400, f"未知类别 {category}，可选 {CATEGORIES}")
+        snap = app.state.shaper.traffic_snapshot(
+            category=category, include_records=include_records)
+        snap["records"] = [_record_out(r) for r in snap["records"]]
+        return ShaperTrafficOut(**snap)
+
+    @app.post("/shaper/reset", tags=["出口限速"],
+             summary="清空限速器的发包计数与逐包明细（不改变限速配置）")
+    def reset_shaper_counters() -> dict:
+        app.state.shaper.reset_counters()
+        return {"status": "cleared"}
+
     # ---------- 中继 UDP 实测 ----------
     @app.get("/relay/query", response_model=RelayUdpAnswer, tags=["中继 UDP"],
              summary="向中继发一个真实 UDP NTP 请求，查看回包、实测偏差与同步状态")
     def query_relay() -> RelayUdpAnswer:
         try:
             answer = app.state.relay_server.query()
-        except OSError:
-            raise HTTPException(503, "中继 UDP 端口不可达")
+        except OSError as exc:
+            if app.state.shaper.enabled:
+                raise HTTPException(
+                    504, "等待中继应答超时：应答包可能在出口限速队列中超过"
+                         "设备应答时限被丢弃，可在 GET /shaper/traffic 查看 dropped 明细"
+                ) from exc
+            raise HTTPException(503, "中继 UDP 端口不可达") from exc
         return RelayUdpAnswer(**answer)
 
     return app
